@@ -11,6 +11,7 @@
 """
 import os
 import re
+import subprocess
 import sys
 import threading
 import zipfile
@@ -55,6 +56,7 @@ class PakIndex(object):
         self.paks = []         # [(路径, ZipFile)]
         self.names = set()     # 小写、正斜杠的完整条目名
         self.dirs = set()      # 小写、正斜杠的目录前缀
+        self.owner = {}        # 小写路径 -> 所属 pak 路径（用于直接用压缩软件打开）
 
     def load(self):
         self.close()
@@ -71,9 +73,12 @@ class PakIndex(object):
             for n in z.namelist():
                 k = n.replace("\\", "/").lower()
                 self.names.add(k)
+                self.owner[k] = p
                 parts = k.split("/")
                 for i in range(1, len(parts)):
-                    self.dirs.add("/".join(parts[:i]))
+                    d = "/".join(parts[:i])
+                    self.dirs.add(d)
+                    self.owner.setdefault(d, p)
 
     def close(self):
         for _p, z in self.paks:
@@ -84,6 +89,7 @@ class PakIndex(object):
         self.paks = []
         self.names = set()
         self.dirs = set()
+        self.owner = {}
 
     def read(self, member):
         for _p, z in self.paks:
@@ -113,6 +119,22 @@ class PakIndex(object):
             if base + suffix in self.names:
                 return True, base + suffix
         return False, ""
+
+    def find_pak(self, path):
+        """返回 path 所属的 pak 文件路径（找不到返回 None）。"""
+        base = path.replace("\\", "/").lower().strip("/")
+        if not base:
+            return None
+        pak = self.owner.get(base)
+        if pak:
+            return pak
+        # 目录可能只登记了更长的子路径，逐级往上找
+        parts = base.split("/")
+        for i in range(len(parts) - 1, 0, -1):
+            pak = self.owner.get("/".join(parts[:i]))
+            if pak:
+                return pak
+        return None
 
 
 # ---------------------------------------------------------------- GUI
@@ -184,7 +206,7 @@ class Viewer(tk.Tk):
         self.tree.pack(side="left", fill="both", expand=True)
         vs.pack(side="right", fill="y")
         self.tree.bind("<<TreeviewSelect>>", self.on_select)
-        self.tree.bind("<Double-Button-1>", self.copy_path)
+        self.tree.bind("<Double-Button-1>", self.open_in_archiver)
 
         right = tk.LabelFrame(body, text="详情", width=330)
         right.pack(side="right", fill="y", padx=(8, 0))
@@ -200,8 +222,10 @@ class Viewer(tk.Tk):
                          font=("Consolas", 9), fg="#222222")
             v.pack(fill="x", padx=8)
             self.detail[k] = v
+        tk.Button(right, text="用压缩软件打开所在 pak",
+                  command=self.open_in_archiver).pack(fill="x", padx=8, pady=(16, 4))
         tk.Button(right, text="复制 path", command=self.copy_path).pack(
-            fill="x", padx=8, pady=(16, 4))
+            fill="x", padx=8, pady=(0, 4))
 
         self.status = tk.Label(self, text="就绪", anchor="w",
                                font=("Microsoft YaHei UI", 9))
@@ -314,6 +338,47 @@ class Viewer(tk.Tk):
         self.clipboard_clear()
         self.clipboard_append(r["path"])
         self.status.config(text="已复制: " + r["path"])
+
+    def open_in_archiver(self, _evt=None):
+        """用系统安装的压缩软件打开这条 path 所在的 pak。"""
+        sel = self.tree.selection()
+        if not sel:
+            return
+        r = self.view_rows[self.tree.index(sel[0])]
+        if self.index is None:
+            return
+        pak = self.index.find_pak(r["path"])
+        if not pak or not os.path.isfile(pak):
+            messagebox.showinfo("找不到 pak", "无法定位这条 path 所在的 pak。")
+            return
+
+        exe = _find_archiver()
+        internal = r["path"].replace("\\", "/").strip("/")
+        try:
+            if exe:
+                subprocess.Popen([exe, pak])
+            else:
+                os.startfile(pak)
+            self.status.config(text="已用压缩软件打开: " + os.path.basename(pak)
+                               + "  内部路径: " + internal)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("打开失败", str(exc))
+
+
+def _find_archiver():
+    """优先 7-Zip，其次 WinRAR / Bandizip；都没有就交给系统关联。"""
+    candidates = [
+        r"C:\Program Files\7-Zip\7zFM.exe",
+        r"C:\Program Files (x86)\7-Zip\7zFM.exe",
+        r"C:\Program Files\WinRAR\WinRAR.exe",
+        r"C:\Program Files (x86)\WinRAR\WinRAR.exe",
+        r"C:\Program Files\Bandizip\Bandizip.exe",
+        r"C:\Program Files (x86)\Bandizip\Bandizip.exe",
+    ]
+    for p in candidates:
+        if os.path.isfile(p):
+            return p
+    return None
 
 
 def main():
