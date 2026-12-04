@@ -18,10 +18,46 @@ import threading
 import zipfile
 import xml.etree.ElementTree as ET
 
+
+def _setup_dpi():
+    """必须在 import tkinter 之前调用，否则 Windows 会把窗口位图拉伸，界面发糊。"""
+    scale = 1.0
+    if sys.platform != "win32":
+        return scale
+    try:
+        import ctypes
+        # Win10 1703+：每显示器 DPI 感知（v2），返回缩放比例
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        except Exception:  # noqa: BLE001
+            try:
+                ctypes.windll.user32.SetProcessDPIAware()
+            except Exception:  # noqa: BLE001
+                pass
+        hdc = ctypes.windll.user32.GetDC(0)
+        dpi = ctypes.windll.gdi32.GetDeviceCaps(hdc, 88)   # LOGPIXELSX
+        ctypes.windll.user32.ReleaseDC(0, hdc)
+        if dpi and dpi > 0:
+            scale = dpi / 96.0
+    except Exception:  # noqa: BLE001
+        pass
+    return scale
+
+
+DPI_SCALE = _setup_dpi()
+
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
 DEFAULT_DIR = r"F:\闪电战 MK+IF+CW（1940～1990）\Run\mods\Mission Kursk\Data"
+
+# 字体/尺寸统一按 DPI 放大，避免清晰但过小
+def F(size, bold=False):
+    # DPI-aware 后 Windows 按物理像素渲染，字体不再额外放大
+    return ("Microsoft YaHei UI", max(8, int(size)), "bold" if bold else "normal")
+
+def PX(v):
+    return max(1, int(round(v * DPI_SCALE)))
 
 
 # ---------------------------------------------------------------- 数据层
@@ -201,6 +237,14 @@ class Viewer(tk.Tk):
         self.title("modobjects.xml 查看器")
         self.geometry("1180x720+60+40")
         self.minsize(820, 520)
+        # DPI-aware 下 geometry 用物理像素；居中显示避免跑到屏幕角落
+        self.update_idletasks()
+        sw = self.winfo_screenwidth()
+        sh = self.winfo_screenheight()
+        w = min(1180, sw - 40)
+        h = min(720, sh - 60)
+        self.geometry("{}x{}+{}+{}".format(w, h, (sw - w) // 2, (sh - h) // 2))
+        self.lift()
 
         self.dir_var = tk.StringVar(value=DEFAULT_DIR)
         self.search_var = tk.StringVar()
@@ -222,6 +266,12 @@ class Viewer(tk.Tk):
         self.after(200, lambda: self.load_dir(DEFAULT_DIR))
 
     def _build_ui(self):
+        style = ttk.Style(self)
+        base = 9
+        style.configure("Treeview", font=("Consolas", base),
+                        rowheight=22)
+        style.configure("Treeview.Heading", font=F(9, True))
+        style.configure("TCombobox", font=("Consolas", base))
         top = tk.Frame(self)
         top.pack(side="top", fill="x", padx=8, pady=(8, 4))
 
@@ -275,23 +325,21 @@ class Viewer(tk.Tk):
         for k, label in (("name", "name"), ("type", "type"),
                          ("game_type", "game_type"), ("path", "path")):
             tk.Label(right, text=label + ":", anchor="w",
-                     font=("Microsoft YaHei UI", 9, "bold")).pack(fill="x", padx=8,
-                                                                   pady=(8, 0))
+                     font=F(9, True)).pack(fill="x", padx=8, pady=(8, 0))
             v = tk.Entry(right, font=("Consolas", 9))
             v.pack(fill="x", padx=8)
             self.edits[k] = v
         for k, label in (("exists", "exists"), ("sample", "匹配条目")):
             tk.Label(right, text=label + ":", anchor="w",
-                     font=("Microsoft YaHei UI", 9, "bold")).pack(fill="x", padx=8,
-                                                                   pady=(8, 0))
+                     font=F(9, True)).pack(fill="x", padx=8, pady=(8, 0))
             v = tk.Label(right, text="", anchor="w", justify="left", wraplength=300,
-                         font=("Consolas", 9), fg="#222222")
+                         font=("Consolas", max(8, PX(9))), fg="#222222")
             v.pack(fill="x", padx=8)
             self.detail[k] = v
 
         # 编辑区（照 .mod 编辑器：应用 -> dirty -> 保存）
         tk.Label(right, text="编辑（改完点应用）:", anchor="w",
-                 font=("Microsoft YaHei UI", 9, "bold")).pack(fill="x", padx=8, pady=(12, 2))
+                 font=F(9, True)).pack(fill="x", padx=8, pady=(12, 2))
         eb = tk.Frame(right)
         eb.pack(fill="x", padx=8)
         tk.Button(eb, text="应用", width=6, command=self.apply_edit).pack(side="left")
@@ -307,7 +355,7 @@ class Viewer(tk.Tk):
             fill="x", padx=8, pady=(0, 4))
 
         self.status = tk.Label(self, text="就绪", anchor="w",
-                               font=("Microsoft YaHei UI", 9))
+                               font=F(9))
         self.status.pack(side="bottom", fill="x", padx=8, pady=4)
 
     # ------------------------------------------------------------ 数据
@@ -544,10 +592,15 @@ class Viewer(tk.Tk):
             return
         default = os.path.join(os.path.dirname(self.dir_var.get().rstrip("\\/")),
                                "modobjects_edited.xml")
-        path = filedialog.asksaveasfilename(
-            title="保存编辑后的 modobjects.xml",
-            initialdir=os.path.dirname(default), initialname=os.path.basename(default),
-            defaultextension=".xml", filetypes=[("XML 文件", "*.xml"), ("所有文件", "*.*")])
+        try:
+            path = filedialog.asksaveasfilename(
+                title="保存编辑后的 modobjects.xml",
+                initialdir=os.path.dirname(default), initialfile=os.path.basename(default),
+                defaultextension=".xml",
+                filetypes=[("XML 文件", "*.xml"), ("所有文件", "*.*")])
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("另存为失败", str(exc))
+            return
         if not path:
             return
         # 备份已存在的目标文件
