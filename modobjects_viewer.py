@@ -11,6 +11,7 @@
 """
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -33,6 +34,62 @@ def _strip_dash(text):
     clean = re.sub(r"<!--.*?-->", "", text, flags=re.S)
     lines = [re.sub(r"^\s*-[\s]*", "", ln) for ln in clean.splitlines()]
     return "\n".join(lines)
+
+
+def validate_xml(text, label="XML"):
+    """直接解析原始文本，返回 (ok, 消息)。失败时带行号和附近内容。"""
+    try:
+        ET.fromstring(text)
+        return True, "%s 语法正常" % label
+    except ET.ParseError as exc:
+        line, col = getattr(exc, "position", (0, 0))
+        lines = text.splitlines()
+        snippet = lines[line - 1].strip()[:120] if 0 < line <= len(lines) else ""
+        return False, "%s 第 %d 行第 %d 列：%s\n附近：%s" % (
+            label, line, col, exc, snippet)
+
+
+def check_modobjects(text, label="modobjects.xml"):
+    """语法 + 语义校验。
+
+    返回 (语法ok, 语法消息, 问题列表)。
+    pak 里那份的 '-' 标记其实是合法 XML 文本，只有语义检查才能发现。
+    """
+    ok, msg = validate_xml(text, label)
+    problems = []
+    if not ok:
+        return False, msg, [msg]
+
+    dash = len(re.findall(r"^\s*-", text, flags=re.M))
+    if dash:
+        problems.append("行首误写的 '-' 标记 %d 处（会被当成文本节点）" % dash)
+
+    root = ET.fromstring(text)
+    items = root.findall(".//item")
+    empties = 0
+    names = []
+    for i, it in enumerate(items, 1):
+        vals = {}
+        for k in ("name", "type", "game_type", "path"):
+            el = it.find(k)
+            v = (el.text or "").strip() if el is not None else ""
+            vals[k] = v
+            if el is None or not v:
+                empties += 1
+        names.append(vals["name"])
+    if empties:
+        problems.append("空字段 %d 个" % empties)
+
+    seen = {}
+    for n in names:
+        seen[n] = seen.get(n, 0) + 1
+    dup = {k: v for k, v in seen.items() if v > 1 and k}
+    if dup:
+        problems.append("重复 name %d 个（如 %s）" % (
+            len(dup), ", ".join(list(dup)[:3])))
+
+    problems.append("item 共 %d 条" % len(items))
+    return True, msg, problems
 
 
 def parse_modobjects(text):
@@ -154,6 +211,8 @@ class Viewer(tk.Tk):
         self.view_rows = []
         self.index = None
         self.loading = False
+        self._xml_root = None
+        self.dirty = False
 
         self._build_ui()
         self.search_var.trace("w", lambda *_a: self.refresh())
@@ -211,10 +270,17 @@ class Viewer(tk.Tk):
         right = tk.LabelFrame(body, text="详情", width=330)
         right.pack(side="right", fill="y", padx=(8, 0))
         right.pack_propagate(False)
+        self.edits = {}
         self.detail = {}
         for k, label in (("name", "name"), ("type", "type"),
-                         ("game_type", "game_type"), ("path", "path"),
-                         ("exists", "exists"), ("sample", "匹配条目")):
+                         ("game_type", "game_type"), ("path", "path")):
+            tk.Label(right, text=label + ":", anchor="w",
+                     font=("Microsoft YaHei UI", 9, "bold")).pack(fill="x", padx=8,
+                                                                   pady=(8, 0))
+            v = tk.Entry(right, font=("Consolas", 9))
+            v.pack(fill="x", padx=8)
+            self.edits[k] = v
+        for k, label in (("exists", "exists"), ("sample", "匹配条目")):
             tk.Label(right, text=label + ":", anchor="w",
                      font=("Microsoft YaHei UI", 9, "bold")).pack(fill="x", padx=8,
                                                                    pady=(8, 0))
@@ -222,8 +288,21 @@ class Viewer(tk.Tk):
                          font=("Consolas", 9), fg="#222222")
             v.pack(fill="x", padx=8)
             self.detail[k] = v
+
+        # 编辑区（照 .mod 编辑器：应用 -> dirty -> 保存）
+        tk.Label(right, text="编辑（改完点应用）:", anchor="w",
+                 font=("Microsoft YaHei UI", 9, "bold")).pack(fill="x", padx=8, pady=(12, 2))
+        eb = tk.Frame(right)
+        eb.pack(fill="x", padx=8)
+        tk.Button(eb, text="应用", width=6, command=self.apply_edit).pack(side="left")
+        tk.Button(eb, text="新增", width=6, command=self.add_item).pack(side="left", padx=(4, 0))
+        tk.Button(eb, text="删除", width=6, command=self.delete_item).pack(side="left", padx=(4, 0))
+        tk.Button(right, text="校验 XML 语法", command=self.check_xml).pack(
+            fill="x", padx=8, pady=(6, 2))
+        tk.Button(right, text="保存为独立文件…", command=self.save_xml).pack(
+            fill="x", padx=8, pady=(2, 2))
         tk.Button(right, text="用压缩软件打开所在 pak",
-                  command=self.open_in_archiver).pack(fill="x", padx=8, pady=(16, 4))
+                  command=self.open_in_archiver).pack(fill="x", padx=8, pady=(6, 2))
         tk.Button(right, text="复制 path", command=self.copy_path).pack(
             fill="x", padx=8, pady=(0, 4))
 
@@ -257,13 +336,20 @@ class Viewer(tk.Tk):
                 if not data:
                     return folder, None, "没有找到 modobjects.xml"
                 text = data.decode("utf-8-sig", "ignore")
+                raw_ok, raw_msg = validate_xml(text, "pak 内 modobjects.xml")
+                clean = _strip_dash(text)
+                xml_root = ET.fromstring(clean)
                 rows = parse_modobjects(text)
+                # 每个 row 绑到真实的 <item> 元素，编辑时改元素而不是改 dict
+                elements = xml_root.findall(".//item")
+                for r, el in zip(rows, elements):
+                    r["_el"] = el
                 dash = len(re.findall(r"^\s*-", text, flags=re.M))
                 for r in rows:
                     ok, sample = idx.check_path(r["path"])
                     r["exists"] = ok
                     r["sample"] = sample
-                return folder, (idx, rows, dash), None
+                return folder, (idx, rows, xml_root, dash, raw_ok, raw_msg), None
             except Exception as exc:  # noqa: BLE001
                 return folder, None, str(exc)
 
@@ -273,16 +359,21 @@ class Viewer(tk.Tk):
                 messagebox.showerror("读取失败", err)
                 self.status.config(text="失败: " + err)
                 return
-            idx, rows, dash = result
+            idx, rows, xml_root, dash, raw_ok, raw_msg = result
             self.index = idx
             self.rows = rows
+            self._xml_root = xml_root
+            self.dirty = False
+            self.raw_xml_ok = raw_ok
+            self.raw_xml_msg = raw_msg
             types = sorted({r["type"] for r in rows if r["type"]})
             gts = sorted({r["game_type"] for r in rows if r["game_type"]})
             self.cb_type.configure(values=["全部"] + types)
             self.cb_gt.configure(values=["全部"] + gts)
-            self.status.config(text="%s | %d 条 | 清洗 '-' 标记 %d 行 | exists %d 条"
-                               % (folder, len(rows), dash,
-                                  sum(1 for r in rows if r["exists"])))
+            self.status.config(text="%s | %d 条 | exists %d 条 | 原文件语法：%s（清洗 '-' %d 行）"
+                               % (folder, len(rows),
+                                  sum(1 for r in rows if r["exists"]),
+                                  "正常" if raw_ok else "有错", dash))
             self.refresh()
 
         def run():
@@ -326,9 +417,158 @@ class Viewer(tk.Tk):
         idx = self.tree.index(sel[0])
         r = self.view_rows[idx]
         for k in ("name", "type", "game_type", "path"):
-            self.detail[k].config(text=r[k] or "—")
+            self.edits[k].delete(0, "end")
+            self.edits[k].insert(0, r[k])
         self.detail["exists"].config(text="是" if r["exists"] else "否")
         self.detail["sample"].config(text=r.get("sample") or "—")
+
+    # ------------------------------------------------------------ 编辑
+    def _mark_dirty(self):
+        self.dirty = True
+        self.title("modobjects.xml 查看器  * 已修改未保存")
+
+    def _current_row(self):
+        sel = self.tree.selection()
+        if not sel:
+            return None
+        return self.view_rows[self.tree.index(sel[0])]
+
+    def apply_edit(self):
+        """把右侧字段写回当前 <item> 元素（照 .mod 编辑器的 应用/保存 两步）。"""
+        r = self._current_row()
+        if r is None or "_el" not in r:
+            messagebox.showinfo("应用", "先在列表里选中一条。")
+            return
+        el = r["_el"]
+        for k in ("name", "type", "game_type", "path"):
+            val = self.edits[k].get().strip()
+            r[k] = val
+            child = el.find(k)
+            if child is None:
+                child = ET.SubElement(el, k)
+            child.text = val
+        # path 变了重算 exists
+        ok, sample = (self.index.check_path(r["path"]) if self.index else (False, ""))
+        r["exists"] = ok
+        r["sample"] = sample
+        self._mark_dirty()
+        self.refresh()
+        self.status.config(text="已应用修改（记得点保存）")
+
+    def add_item(self):
+        """新增一条空白 <item>，插到当前选中行后面。"""
+        if self._xml_root is None:
+            return
+        obj = self._xml_root.find(".//Objects")
+        if obj is None:
+            messagebox.showerror("新增失败", "找不到 <Objects> 节点。")
+            return
+        el = ET.Element("item")
+        for k in ("name", "type", "game_type", "path"):
+            ET.SubElement(el, k).text = ""
+        row = {"name": "", "type": "mesh", "game_type": "unit", "path": "",
+               "exists": False, "sample": "", "_el": el}
+
+        pos = len(self.rows)
+        r = self._current_row()
+        if r is not None and r in self.rows:
+            pos = self.rows.index(r) + 1
+        self.rows.insert(pos, row)
+
+        children = list(obj)
+        if r is not None and r.get("_el") in children:
+            obj.insert(children.index(r["_el"]) + 1, el)
+        else:
+            obj.append(el)
+
+        self._mark_dirty()
+        self.refresh()
+        # 选中新行
+        for iid in self.tree.get_children(""):
+            if self.tree.item(iid, "values")[0] == "" and \
+                    self.view_rows[self.tree.index(iid)] is row:
+                self.tree.selection_set(iid)
+                self.tree.see(iid)
+                break
+        self.status.config(text="已新增一条空记录，填好字段后点应用")
+
+    def delete_item(self):
+        r = self._current_row()
+        if r is None:
+            return
+        if not messagebox.askyesno("删除", "确定删除这条记录吗？\n\n" + (r["name"] or "(空名)")):
+            return
+        el = r.get("_el")
+        if el is not None:
+            for parent in self._xml_root.iter():
+                if el in list(parent):
+                    parent.remove(el)
+                    break
+        self.rows.remove(r)
+        self._mark_dirty()
+        self.refresh()
+        self.status.config(text="已删除（记得点保存）")
+
+    def check_xml(self):
+        """校验当前内存里的树（语法 + 语义）。"""
+        if self._xml_root is None:
+            messagebox.showinfo("校验", "还没有载入 XML。")
+            return
+        body = ET.tostring(self._xml_root, encoding="unicode")
+        ok, msg, problems = check_modobjects(body, "当前编辑的 XML")
+        text = msg + "\n\n" + "\n".join("· " + p for p in problems)
+        if ok and not problems:
+            messagebox.showinfo("校验通过", text)
+        elif ok:
+            messagebox.showwarning("语法正常，但有数据问题", text)
+        else:
+            messagebox.showerror("校验失败", text)
+        self.status.config(text=("语法正常" if ok else "语法错误") + " | "
+                           + "；".join(problems[:3]))
+
+    def save_xml(self):
+        """导出为独立文件：先校验 → 备份已存在文件 → 写回。"""
+        if self._xml_root is None:
+            messagebox.showinfo("保存", "还没有载入 XML。")
+            return
+        body = ET.tostring(self._xml_root, encoding="unicode")
+        ok, msg, problems = check_modobjects(body, "当前编辑的 XML")
+        if not ok:
+            messagebox.showerror("保存取消", "XML 语法有误：\n\n" + msg)
+            return
+        real = [p for p in problems if not p.startswith("item 共")]
+        if real and not messagebox.askyesno(
+                "数据检查", "语法正常，但发现：\n\n" + "\n".join("· " + p for p in real)
+                + "\n\n仍要保存吗？"):
+            self.status.config(text="已取消保存")
+            return
+        default = os.path.join(os.path.dirname(self.dir_var.get().rstrip("\\/")),
+                               "modobjects_edited.xml")
+        path = filedialog.asksaveasfilename(
+            title="保存编辑后的 modobjects.xml",
+            initialdir=os.path.dirname(default), initialname=os.path.basename(default),
+            defaultextension=".xml", filetypes=[("XML 文件", "*.xml"), ("所有文件", "*.*")])
+        if not path:
+            return
+        # 备份已存在的目标文件
+        if os.path.exists(path):
+            bak = path + ".bak"
+            try:
+                if not os.path.exists(bak):
+                    shutil.copy2(path, bak)
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            text = '<?xml version="1.0"?>\n' + body.replace(" />", "/>") + "\n"
+            with open(path, "w", encoding="utf-8", newline="\r\n") as fh:
+                fh.write(text)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("保存失败", str(exc))
+            return
+        self.dirty = False
+        self.title("modobjects.xml 查看器")
+        self.status.config(text="已保存: " + path)
+        messagebox.showinfo("保存完成", path + "\n\n原 pak 未改动。")
 
     def copy_path(self, _evt=None):
         sel = self.tree.selection()
