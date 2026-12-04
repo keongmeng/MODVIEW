@@ -257,6 +257,9 @@ class Viewer(tk.Tk):
         self.loading = False
         self._xml_root = None
         self.dirty = False
+        self.sort_col = None      # 当前排序列
+        self.sort_desc = False
+        self._iid_row = {}        # iid -> row，多选/排序后靠它定位
 
         self._build_ui()
         self.search_var.trace("w", lambda *_a: self.refresh())
@@ -297,17 +300,33 @@ class Viewer(tk.Tk):
         self.cb_gt.pack(side="left", padx=(2, 10))
         tk.Checkbutton(bar, text="只看 exists", variable=self.only_exists).pack(side="left")
 
+        # 选择辅助（像资源管理器那样多选/隔行选）
+        sel_bar = tk.Frame(self)
+        sel_bar.pack(side="top", fill="x", padx=8, pady=(0, 4))
+        tk.Label(sel_bar, text="选择:", font=F(9)).pack(side="left", padx=(0, 4))
+        for txt, cmd in (("全选", self.sel_all), ("反选", self.sel_invert),
+                         ("奇数行", lambda: self.sel_parity(1)),
+                         ("偶数行", lambda: self.sel_parity(0)),
+                         ("清除", self.sel_clear)):
+            tk.Button(sel_bar, text=txt, command=cmd, font=F(8)).pack(
+                side="left", padx=(0, 4))
+        self.lb_sel = tk.Label(sel_bar, text="已选 0 条", font=F(8), fg="#555555")
+        self.lb_sel.pack(side="left", padx=(10, 0))
+        tk.Button(sel_bar, text="批量删除", command=self.delete_selected,
+                  font=F(8), fg="#a00").pack(side="right")
+
         body = tk.Frame(self)
         body.pack(side="top", fill="both", expand=True, padx=8, pady=4)
 
         left = tk.Frame(body, width=760)
         left.pack(side="left", fill="both", expand=True)
         cols = ("name", "type", "gt", "path", "exists")
-        self.tree = ttk.Treeview(left, columns=cols, show="headings", selectmode="browse")
+        self.tree = ttk.Treeview(left, columns=cols, show="headings",
+                                 selectmode="extended")
         for c, t, w in (("name", "名称", 220), ("type", "类型", 70),
                         ("gt", "game_type", 90), ("path", "路径", 380),
                         ("exists", "exists", 60)):
-            self.tree.heading(c, text=t)
+            self.tree.heading(c, text=t, command=lambda _c=c: self.sort_by(_c))
             self.tree.column(c, width=w, anchor="w",
                              stretch=(c == "path"))
         vs = ttk.Scrollbar(left, orient="vertical", command=self.tree.yview)
@@ -446,29 +465,95 @@ class Viewer(tk.Tk):
             if q and q not in r["name"].lower() and q not in r["path"].lower():
                 continue
             out.append(r)
+
+        # 表头排序
+        if self.sort_col:
+            keymap = {"name": "name", "type": "type", "gt": "game_type",
+                      "path": "path", "exists": "exists"}
+            k = keymap.get(self.sort_col, "name")
+            if k == "exists":
+                out.sort(key=lambda r: bool(r.get("exists")), reverse=self.sort_desc)
+            else:
+                out.sort(key=lambda r: (r.get(k) or "").lower(), reverse=self.sort_desc)
+
+        # 记住原来的选中项（按 row 对象），重建后恢复
+        keep = {id(r) for r in self._selected_rows()}
         self.view_rows = out
         self.tree.delete(*self.tree.get_children())
+        self._iid_row = {}
         for r in out:
             iid = self.tree.insert("", "end", values=(
                 r["name"], r["type"], r["game_type"], r["path"],
                 "是" if r["exists"] else "否"))
+            self._iid_row[iid] = r
             if not r["exists"]:
                 self.tree.item(iid, tags=("missing",))
+            if id(r) in keep:
+                self.tree.selection_add(iid)
         self.tree.tag_configure("missing", foreground="#c0392b")
+        self._update_sel_label()
         self.status.config(text=self.status.cget("text").split(" | 显示")[0]
                            + " | 显示 %d 条" % len(out))
 
+    def _selected_rows(self):
+        return [self._iid_row[iid] for iid in self.tree.selection()
+                if iid in self._iid_row]
+
+    def _update_sel_label(self):
+        n = len(self.tree.selection())
+        if hasattr(self, "lb_sel"):
+            self.lb_sel.config(text="已选 %d 条" % n)
+
+    def sort_by(self, col):
+        """点表头：同列切换升降序，换列则重置为升序。"""
+        if self.sort_col == col:
+            self.sort_desc = not self.sort_desc
+        else:
+            self.sort_col, self.sort_desc = col, False
+        for c, t in (("name", "名称"), ("type", "类型"), ("gt", "game_type"),
+                     ("path", "路径"), ("exists", "exists")):
+            arrow = ""
+            if c == self.sort_col:
+                arrow = " ▼" if self.sort_desc else " ▲"
+            self.tree.heading(c, text=t + arrow)
+        self.refresh()
+
+    def sel_all(self):
+        self.tree.selection_set(self.tree.get_children(""))
+        self._update_sel_label()
+        self.on_select()
+
+    def sel_clear(self):
+        self.tree.selection_remove(*self.tree.selection())
+        self._update_sel_label()
+
+    def sel_invert(self):
+        cur = set(self.tree.selection())
+        self.tree.selection_set([i for i in self.tree.get_children("") if i not in cur])
+        self._update_sel_label()
+        self.on_select()
+
+    def sel_parity(self, odd):
+        """按当前显示顺序选奇数行/偶数行（隔行选）。"""
+        kids = self.tree.get_children("")
+        self.tree.selection_set([k for i, k in enumerate(kids)
+                                 if (i % 2 == 0) == bool(odd)])
+        self._update_sel_label()
+        self.on_select()
+
     def on_select(self, _evt=None):
-        sel = self.tree.selection()
-        if not sel:
+        self._update_sel_label()
+        rows = self._selected_rows()
+        if not rows:
             return
-        idx = self.tree.index(sel[0])
-        r = self.view_rows[idx]
+        r = rows[0]
         for k in ("name", "type", "game_type", "path"):
             self.edits[k].delete(0, "end")
             self.edits[k].insert(0, r[k])
         self.detail["exists"].config(text="是" if r["exists"] else "否")
         self.detail["sample"].config(text=r.get("sample") or "—")
+        if len(rows) > 1:
+            self.status.config(text="已选 %d 条（详情显示第一条）" % len(rows))
 
     # ------------------------------------------------------------ 编辑
     def _mark_dirty(self):
@@ -479,29 +564,37 @@ class Viewer(tk.Tk):
         sel = self.tree.selection()
         if not sel:
             return None
-        return self.view_rows[self.tree.index(sel[0])]
+        return self._iid_row.get(sel[0])
 
     def apply_edit(self):
-        """把右侧字段写回当前 <item> 元素（照 .mod 编辑器的 应用/保存 两步）。"""
-        r = self._current_row()
-        if r is None or "_el" not in r:
+        """把右侧字段写回 <item>。多选时批量应用到所有选中行。"""
+        rows = self._selected_rows()
+        if not rows:
             messagebox.showinfo("应用", "先在列表里选中一条。")
             return
-        el = r["_el"]
-        for k in ("name", "type", "game_type", "path"):
-            val = self.edits[k].get().strip()
-            r[k] = val
-            child = el.find(k)
-            if child is None:
-                child = ET.SubElement(el, k)
-            child.text = val
-        # path 变了重算 exists
-        ok, sample = (self.index.check_path(r["path"]) if self.index else (False, ""))
-        r["exists"] = ok
-        r["sample"] = sample
+        vals = {k: self.edits[k].get().strip()
+                for k in ("name", "type", "game_type", "path")}
+        if len(rows) > 1:
+            if not messagebox.askyesno(
+                    "批量应用",
+                    "把右侧这组值应用到选中的 %d 条记录？" % len(rows)):
+                return
+        for r in rows:
+            el = r.get("_el")
+            if el is None:
+                continue
+            for k, val in vals.items():
+                r[k] = val
+                child = el.find(k)
+                if child is None:
+                    child = ET.SubElement(el, k)
+                child.text = val
+            ok, sample = (self.index.check_path(r["path"]) if self.index else (False, ""))
+            r["exists"] = ok
+            r["sample"] = sample
         self._mark_dirty()
         self.refresh()
-        self.status.config(text="已应用修改（记得点保存）")
+        self.status.config(text="已应用修改到 %d 条（记得点保存）" % len(rows))
 
     def add_item(self):
         """新增一条空白 <item>，插到当前选中行后面。"""
@@ -532,30 +625,43 @@ class Viewer(tk.Tk):
         self._mark_dirty()
         self.refresh()
         # 选中新行
-        for iid in self.tree.get_children(""):
-            if self.tree.item(iid, "values")[0] == "" and \
-                    self.view_rows[self.tree.index(iid)] is row:
+        for iid, rr in self._iid_row.items():
+            if rr is row:
                 self.tree.selection_set(iid)
                 self.tree.see(iid)
                 break
         self.status.config(text="已新增一条空记录，填好字段后点应用")
 
     def delete_item(self):
-        r = self._current_row()
-        if r is None:
+        self.delete_selected()
+
+    def delete_selected(self):
+        """删除所有选中行（支持多选）。"""
+        rows = self._selected_rows()
+        if not rows:
             return
-        if not messagebox.askyesno("删除", "确定删除这条记录吗？\n\n" + (r["name"] or "(空名)")):
+        if len(rows) > 1:
+            ok = messagebox.askyesno(
+                "批量删除", "确定删除选中的 %d 条记录吗？" % len(rows))
+        else:
+            ok = messagebox.askyesno(
+                "删除", "确定删除这条记录吗？\n\n" + (rows[0]["name"] or "(空名)"))
+        if not ok:
             return
-        el = r.get("_el")
-        if el is not None:
-            for parent in self._xml_root.iter():
-                if el in list(parent):
-                    parent.remove(el)
-                    break
-        self.rows.remove(r)
+        for r in rows:
+            el = r.get("_el")
+            if el is not None:
+                for parent in self._xml_root.iter():
+                    if el in list(parent):
+                        parent.remove(el)
+                        break
+            try:
+                self.rows.remove(r)
+            except ValueError:
+                pass
         self._mark_dirty()
         self.refresh()
-        self.status.config(text="已删除（记得点保存）")
+        self.status.config(text="已删除 %d 条（记得点保存）" % len(rows))
 
     def check_xml(self):
         """校验当前内存里的树（语法 + 语义）。"""
@@ -627,7 +733,7 @@ class Viewer(tk.Tk):
         sel = self.tree.selection()
         if not sel:
             return
-        r = self.view_rows[self.tree.index(sel[0])]
+        r = self._iid_row.get(sel[0])
         self.clipboard_clear()
         self.clipboard_append(r["path"])
         self.status.config(text="已复制: " + r["path"])
@@ -637,7 +743,7 @@ class Viewer(tk.Tk):
         sel = self.tree.selection()
         if not sel:
             return
-        r = self.view_rows[self.tree.index(sel[0])]
+        r = self._iid_row.get(sel[0])
         if self.index is None:
             return
         pak = self.index.find_pak(r["path"])
